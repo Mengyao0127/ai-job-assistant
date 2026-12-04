@@ -35,9 +35,26 @@ jd_requirements = [line.strip("- ").strip() for line in response.text.split("\n"
 jd_embeddings = model.encode(jd_requirements)
 resume_embeddings = model.encode(resume_points)
 
-print("Matching Resume Points with Job Description Requirements:\n")
+
+# --- RETRIEVE + LLM SCORE ---
+print(" === Job Fit Analysis (LLM scoring) === \n")
 for i, req in enumerate(jd_requirements):
-    scores = util.cos_sim(jd_embeddings[i],resume_embeddings)
-    best = scores.max().item()
-    tag = "GAP" if best < 0.4 else "MATCH"
-    print(f"[{tag}] {best:.3f} {req}")
+    #retrieval
+    scores = util.cos_sim(jd_embeddings[i], resume_embeddings)
+    best_idx = scores.argmax().item()
+    evidence = resume_points[best_idx]
+
+    # LLM scoring
+    judging_prompt = f"""You are a hiring manager evaluating whether a candidate's experience satisfies a job requirement.
+    Respond in the following format:
+    MATCH - <short reason>
+    or
+    GAP - <short reason>
+    Do not include any other text or commentary.
+    Job Requirement: {req}
+    Evidence: {evidence}
+    """ 
+    verdict = client.models.generate_content(model = "gemini-3.5-flash-lite", contents=[judging_prompt])
+    print(f"[{req}]")
+    print(f"   evidence: {evidence}")
+    print(f"   verdict: {verdict.text.strip()}\n")
