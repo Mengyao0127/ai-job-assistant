@@ -1,79 +1,80 @@
-# mini-lsm-kv
+# AI Job Search Assistant
 
-A small key-value storage engine written from scratch in Java 17, following the design of a log-structured merge tree (LSM-tree). I built it to learn how databases such as LevelDB and RocksDB turn fast sequential writes into durable, queryable storage.
+A Python pipeline that reads a job description, pulls out its individual requirements, and checks each one against a list of resume points. For every requirement it reports MATCH or GAP with a short reason. I built it to learn how LLM APIs, text embeddings and retrieval fit together.
 
-## Architecture
+## How it works
 
 ```
-            put(key, value)                                get(key)
-                  |                                            |
-                  v                                            v
-   1. append to write-ahead log (test.wal)       1. look up the MemTable
-                  |                                            | miss
-                  v                                            v
-   2. insert into MemTable (sorted TreeMap)      2. ask the Bloom filter
-                  |                                            | "might contain"
-                  v  flush(path)                               v
-   3. write all entries, in key order,          3. scan the SSTable file
-      to an SSTable file; build a Bloom filter
-      over the flushed keys; clear the MemTable
-
-   recover(walPath): replay the WAL line by line to rebuild the MemTable after a crash
+job description (raw text)
+        |
+        v
+1. Gemini extracts the requirements, one short phrase per line
+        |
+        v
+2. sentence-transformers (all-MiniLM-L6-v2) embeds each requirement and each resume point
+        |
+        v
+3. for each requirement, retrieve the resume point with the highest cosine similarity
+        |
+        v
+4. Gemini judges that requirement against the retrieved evidence: MATCH or GAP, with a reason
 ```
 
-| Component | File | What it does |
-| --- | --- | --- |
-| MemTable | MemTable.java | In-memory write buffer backed by a TreeMap, so keys stay sorted and a flush writes them out in order. Also owns the read path, flush and recovery. |
-| Write-ahead log | Wal.java | Appends every write as a key:value line before the MemTable is updated, so writes can be replayed after a crash. |
-| SSTable | written by MemTable.flush | A sorted, immutable text file of key:value lines on disk. |
-| Bloom filter | BloomFilter.java | A bit array with two hash functions. It answers "definitely not present" or "might be present", which lets the get method skip the disk scan for missing keys. |
-| Benchmark | Main.java | Measures write throughput: 3 runs of 100,000 writes each. |
+## Why retrieval plus an LLM judge
 
-## Build and run
+The first version used embeddings alone: if the best similarity score for a requirement was below 0.4, it was flagged as a gap (see match_detailed.py). Testing it on job description text showed false negatives. "AWS or GCP" scored 0.342 and was marked as a gap even though the resume included AWS work, because the wording was too different for the embedding model.
 
-Requires JDK 17.
+The current pipeline keeps embeddings for what they do well, which is finding the most relevant piece of evidence, and lets the LLM make the final decision. With this change, "AWS or GCP" and "Python" are now correctly marked as matches.
 
-With Maven:
+A second lesson came from the extraction prompt. Vague instructions made the model return markdown with headers and bullets, which broke parsing. The prompt now asks for one plain requirement per line with no extra text.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| pipeline.py | The full pipeline: extract, embed, retrieve, judge |
+| extract_jd.py | Requirement extraction on its own, used to tune the prompt |
+| match_detailed.py | Earlier version: per-requirement matching with an embedding threshold |
+| match_score.py | First experiment: one similarity score for a whole job description against a whole resume section |
+| embedding_demo.py | Shows how sentences become vectors and how cosine similarity compares them |
+| test_llm.py | Checks that the Gemini API key and SDK work |
+| list_models.py | Lists the Gemini models available to the API key |
+
+## Setup
+
+Requires Python 3 and a free Gemini API key from Google AI Studio.
 
 ```bash
-mvn compile
-java -cp target/classes com.luna.kv.Main
+pip install google-genai sentence-transformers
+export GEMINI_API_KEY=your_key_here
+python pipeline.py
 ```
 
-Without Maven:
+The key is read from the GEMINI_API_KEY environment variable and is never written into the code. The .gitignore excludes .env files and virtual environments.
 
-```bash
-javac -d out src/main/java/com/luna/kv/*.java
-java -cp out com.luna.kv.Main
+The first run downloads the all-MiniLM-L6-v2 embedding model.
+
+## Output format
+
+For each extracted requirement, pipeline.py prints the requirement, the retrieved evidence and the verdict:
+
 ```
-
-Main runs the write benchmark and creates test.wal in the working directory (ignored by git). Delete it between runs if you want a fresh log.
-
-## Benchmark
-
-Main times 100,000 writes per run, 3 runs in a row, and prints operations per second. Each write appends to the WAL and inserts into the MemTable.
-
-On my laptop the result was about 175,000 writes per second. The number depends heavily on the machine and on the durability setting below, so treat it as a rough figure.
-
-Durability note: the WAL calls BufferedWriter.flush() after each write. That hands the data to the operating system's page cache but does not call fsync, so the log survives a process crash but not a power loss. Calling FileChannel.force() on every write would make writes durable and much slower; batching several writes per fsync (group commit) is the usual middle ground. Measuring all three settings is on the roadmap.
+[requirement extracted from the job description]
+   evidence: resume point with the highest similarity
+   verdict: MATCH - short reason   (or GAP - short reason)
+```
 
 ## Current limitations
 
-This is a learning project, and these are the known gaps:
-
-- Only one SSTable is searched. The get method reads sstable_001.txt, so data flushed to any other file is not found, and there is no compaction yet.
-- The Bloom filter lives in memory only. It is rebuilt on each flush but not saved to disk, so after a restart it starts empty.
-- Recovery is manual. recover() must be called explicitly, and the WAL is not truncated after a flush, so it replays entries that are already on disk.
-- Entries are stored as plain key:value text lines, so keys or values that contain a colon or a newline are not supported. Deletes (tombstones) are not supported either.
-- Lookups scan the SSTable line by line instead of using an index or binary search.
-- There are no unit tests yet. JUnit is declared in pom.xml, but the tests are still to be written.
+- The job description and the resume points are hardcoded sample data in pipeline.py. The resume points are placeholders for testing, not a real resume.
+- The pipeline makes one LLM call per requirement, so a long job description is slow and can hit rate limits or temporary 503 errors.
+- Results are printed to the terminal and not stored anywhere.
+- There are no automated tests yet.
 
 ## Roadmap
 
-- JUnit tests: put/get, get after flush, recovery after a simulated crash
-- Benchmark three durability settings: no fsync, fsync per write, group commit
-- Multiple SSTables, searched newest first, then compaction to merge them
-- Persist the Bloom filter next to each SSTable
-- Run recovery automatically on startup and truncate the WAL after a successful flush
-- Deletes with tombstones
-- Replace the TreeMap with a skip list
+- Load a real resume from a file instead of hardcoded points
+- Judge all requirements in a single batched LLM call
+- Store parsed job descriptions, resumes and results in MongoDB
+- Expose the pipeline as an API (FastAPI) and as MCP tools
+- Add a small React and TypeScript frontend
